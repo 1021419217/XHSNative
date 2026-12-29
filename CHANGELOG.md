@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.9.14 · 2026-12-30
+
+- 1.9.13 教训：不搬 page/item frame 是对的（内容不会压顶栏），但完全不补 contentInset 并同步 originalTopInset，会让刷新收尾把内边距恢复为 0，列表内容顶到分类栏层与其重叠。
+- 本版保留原生 page/item frame 不动（列表 bounds 顶部在顶栏下方，永不压顶栏），按「分类栏实际屏幕底部 − 列表 bounds 屏幕顶部（sv.bounds.origin 转换）」闭环计算所需 contentInset.top，并同步到 XYPullToRefreshView.originalTopInset；非刷新动画期校准一次，刷新期不写 inset/offset，由刷新控件自己收尾回落到正确内边距。
+- 「刚刚在看」提示：不再依赖浅层 subviews 遍历，改为 window 整树匹配胶囊尺寸（宽 60~屏宽85%，高 22~64）并避开大容器；不写位移 transform；自动淡出 completion 里无论是否被中断都强制 alpha=0 且 hidden=YES，彻底杜绝常驻不消失。
+
 ## 1.9.13 · 2026-12-30
 
 - 根治「提示条正常」与「冷启动压顶栏闪动」互斥的问题：此前插件把首页 page 与列表容器从原生位置（约 barBottom+channelBarH）上移到 y=0，再靠 contentInset.top 补回；刷新动画期间 inset 未落位，首帧内容便从屏幕顶部画出、约 1 秒刷新结束后才跳回，而 page 上移又令「刚刚在看」提示原生坐标落到灵动岛附近，与插件补的 transform 相互覆盖。
