@@ -956,6 +956,40 @@ static void scheduleRecentPillAutoHide(UIView *pill) {
     });
 }
 
+// 新版小红书的「刚刚在看的内容」提示条挂在更深的悬浮容器里，不再是 page 的直接子视图，
+// 只在浅层 subviews 里找根本找不到，位置也就不会被修复。这里改为从 window 整棵树里找。
+static UIView *findRecentPillIn(UIView *root, NSInteger depth, CGFloat maxWidth) {
+    if (depth > 9) return nil;
+    for (UIView *v in root.subviews) {
+        if (v.hidden || v.alpha < 0.01) continue;
+        if (![v isKindOfClass:UIScrollView.class] && v.subviews.count > 0) {
+            CGFloat h = CGRectGetHeight(v.bounds);
+            CGFloat w = CGRectGetWidth(v.bounds);
+            if (h >= 22 && h <= 60 && w >= 60 && w <= maxWidth && viewMentionsRecentPill(v, 0)) return v;
+        }
+        UIView *found = findRecentPillIn(v, depth + 1, maxWidth);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// 把「刚刚在看的内容」提示条放到分类栏下方 8pt，并接上快速自动淡出。
+// 用实际显示位置（含现有 transform）判断，已经到位就不动它。
+static void fixRecentPillLocation(UIView *window, CGFloat targetTop) {
+    if (!window) return;
+    CGFloat winW = CGRectGetWidth(window.bounds);
+    UIView *pill = findRecentPillIn(window, 0, MAX(120, winW * 0.8));
+    if (!pill) return;
+    scheduleRecentPillAutoHide(pill);
+    CGRect rect = [pill convertRect:pill.bounds toView:window];
+    CGFloat top = CGRectGetMinY(rect);
+    if (top >= targetTop + 4 && top <= targetTop + 44) return;
+    CGFloat delta = (targetTop + 8) - top;
+    CGAffineTransform t = pill.transform;
+    t.ty += delta;
+    pill.transform = t;
+}
+
 static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView *skip, CGFloat barBottom, CGFloat maxW, UIView *owner) {
     static char kFloatingPillShiftedKey;
     for (UIView *v in container.subviews) {
@@ -1214,6 +1248,7 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     }
                 }
                 CGFloat targetTop = barBottom + channelBarH;
+                fixRecentPillLocation(root.window, targetTop);
                 adjustFloatingPillsUnderBar(page, root, topChannelBar, targetTop, pageW, naviBar);
                 for (UIView *item in page.subviews) {
                     if (item == topChannelBar) continue;
@@ -1566,29 +1601,38 @@ static UIView *visibleTextInputIn(UIView *bar) {
 }
 
 // 搜索框的占位文字是独立 label（不在输入框内部），输入框右移时占位文字要一起移，
-// 否则光标会压到第一个字上。
+// 否则光标会压到第一个字上。这里在整棵搜索栏里找输入框左侧的可见文字 label：
+// 不在输入框里的占位 label 移 14pt（比输入框多 4pt 留出光标和文字之间的间隙），
+// 输入框内部的 label 额外补 4pt（加上输入框自身的 10pt，合计也是 14pt）。
+static void collectSearchLabels(UIView *root, NSMutableArray<UILabel *> *out) {
+    for (UIView *sub in root.subviews) {
+        if ([sub isKindOfClass:UILabel.class]) [out addObject:(UILabel *)sub];
+        collectSearchLabels(sub, out);
+    }
+}
+
 static void shiftPlaceholderLabels(UIView *bar, UIView *textInput, CGFloat dx) {
-    UIView *scope = textInput.superview ?: bar;
-    UIView *inputSuper = textInput.superview;
-    CGRect inputBox = textInput.frame;  // 用未叠加 transform 的原生 frame 判断位置
-    for (UIView *sub in scope.subviews) {
-        if (sub == textInput || ![sub isKindOfClass:UILabel.class]) continue;
-        if (sub.superview != inputSuper) continue;
-        if (sub.hidden || sub.alpha < 0.01) continue;
-        UILabel *label = (UILabel *)sub;
+    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    collectSearchLabels(bar, labels);
+    CGRect inputBox = [bar convertRect:textInput.bounds fromView:textInput];
+    for (UILabel *label in labels) {
+        if (label.hidden || label.alpha < 0.01) continue;
         if (![label.text isKindOfClass:NSString.class] || label.text.length == 0) continue;
         if (CGRectGetWidth(label.bounds) < 4 || CGRectGetHeight(label.bounds) < 4) continue;
-        // 排除按钮里的文字
         BOOL inButton = NO;
         for (UIView *up = label.superview; up && up != bar; up = up.superview) {
             if ([up isKindOfClass:UIButton.class]) { inButton = YES; break; }
         }
         if (inButton) continue;
-        // 必须和输入框在同一个水平/垂直区域里（占位文字就在输入框原位置）
-        CGFloat overlap = MIN(CGRectGetMaxY(label.frame), CGRectGetMaxY(inputBox)) - MAX(CGRectGetMinY(label.frame), CGRectGetMinY(inputBox));
-        if (overlap < CGRectGetHeight(inputBox) * 0.6) continue;
-        if (CGRectGetMinX(label.frame) < CGRectGetMinX(inputBox) - 30 || CGRectGetMidX(label.frame) > CGRectGetMidX(inputBox) + 40) continue;
-        [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(dx, 0)]} on:label owner:bar];
+        CGRect lf = [bar convertRect:label.bounds fromView:label];
+        CGFloat overlap = MIN(CGRectGetMaxY(lf), CGRectGetMaxY(inputBox)) - MAX(CGRectGetMinY(lf), CGRectGetMinY(inputBox));
+        if (overlap < CGRectGetHeight(inputBox) * 0.5) continue;
+        // 只动输入框左半部分的文字（占位符/输入文字），不碰右边相机图标、按钮文字
+        if (CGRectGetMinX(lf) > CGRectGetMidX(inputBox) + 20) continue;
+        if (CGRectGetMaxX(lf) < CGRectGetMinX(inputBox) - 30) continue;
+        BOOL insideInput = [label isDescendantOfView:textInput];
+        CGFloat shift = insideInput ? 4.0 : (dx + 4.0);
+        [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(shift, 0)]} on:label owner:bar];
     }
 }
 
