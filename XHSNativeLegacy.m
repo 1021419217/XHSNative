@@ -957,23 +957,24 @@ static void scheduleRecentPillAutoHide(UIView *pill) {
 }
 
 static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView *skip, CGFloat barBottom, CGFloat maxW, UIView *owner) {
+    static char kFloatingPillShiftedKey;
     for (UIView *v in container.subviews) {
         if (v == skip) continue;
         CGFloat w = CGRectGetWidth(v.bounds);
         CGFloat h = CGRectGetHeight(v.bounds);
         BOOL pillLike = !v.hidden && v.alpha > 0.01 && ![v isKindOfClass:UIScrollView.class] && h >= 24 && h <= 56 && w > 60 && w < maxW - 40;
         BOOL recent = viewMentionsRecentPill(v, 0);
+        if (pillLike && recent) scheduleRecentPillAutoHide(v);
+        // 已经让过位的浮层之后不再改它的 transform，交给宿主/上面的定时淡出处理
+        if (objc_getAssociatedObject(v, &kFloatingPillShiftedKey)) continue;
         if (pillLike) {
-            if (recent) scheduleRecentPillAutoHide(v);
-            // 用不受 transform 影响的 center 算它在正常页面布局里的位置；
-            // 只要不在分类栏正下方（比如宿主把它摆到了状态栏/灵动岛，或者它自己带 transform 动画），
-            // 就直接写一个绝对 transform 把它放到分类栏下方 8pt 处
             CGFloat rawY = v.center.y - h / 2.0;
             CGFloat rootY = [root convertPoint:CGPointMake(0, rawY) fromView:container].y;
-            if (rootY < barBottom + 1 || rootY > barBottom + 28) {
+            if (rootY < barBottom + 4) {
                 [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(0, barBottom + 8 - rootY)]} on:v owner:owner];
+                objc_setAssociatedObject(v, &kFloatingPillShiftedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                continue;
             }
-            continue;
         }
         if (!recent) [XHSNativeViewState restoreProperties:@[@"transform"] on:v owner:owner];
     }
@@ -1019,26 +1020,8 @@ static BOOL syncPullToRefreshInset(UIScrollView *sv, CGFloat targetTop, CGFloat 
     return loading;
 }
 
-static BOOL isRefreshSubView(UIView *view) {
-    return [view respondsToSelector:NSSelectorFromString(@"originalTopInset")] &&
-           [view respondsToSelector:NSSelectorFromString(@"setOriginalTopInset:")];
-}
-
-// 冷启动自动刷新那一下：把刷新头先藏起来（宿主可能会在动画里不断改它的 transform，所以用 hidden 最稳）。
-// 结束时只撤销我们的 hidden 覆盖，不碰 alpha/transform，宿主自己怎么收起刷新头照旧。
-static void setRefreshSubViewsHidden(UIScrollView *sv, BOOL hidden) {
-    for (UIView *sub in sv.subviews) {
-        if (!isRefreshSubView(sub)) continue;
-        if (hidden) {
-            [XHSNativeViewState setValues:@{@"hidden": @YES} on:sub owner:sv];
-        } else {
-            [XHSNativeViewState restoreProperties:@[@"hidden"] on:sub owner:sv];
-        }
-    }
-}
-
 static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBottom) {
-    static char kAppliedHomeTopKey, kColdRefreshHiddenKey;
+    static char kAppliedHomeTopKey;
     if ([view isKindOfClass:UIScrollView.class]) {
         UIScrollView *sv = (UIScrollView *)view;
         if (CGRectGetHeight(sv.bounds) < 200) return;
@@ -1058,28 +1041,22 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     insetChanged = YES;
                 }
             }
-            // 先同步 XYPullToRefreshView.originalTopInset。刷新加载中绝不改写 contentInset，
+            // 先同步 XYPullToRefreshView.originalTopInset；刷新加载中绝不改写 contentInset，
             // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204。
-            // 例外：冷启动自动刷新时（首次布局）必须先把顶部 inset/offset 落好，否则首帧内容会顶到顶栏后面、
-            // 等刷新结束才跳到正确位置（就是打开时闪一下）。这时把刷新头透明掉，用户看不到转圈，内容位置也一步到位。
-            BOOL loading = syncPullToRefreshInset(sv, targetTop, NULL);
-            BOOL coldRefresh = (prevApplied == nil) && sv.contentOffset.y <= 2.0;
-            BOOL hiddenBefore = [objc_getAssociatedObject(sv, &kColdRefreshHiddenKey) boolValue];
-            if (loading) {
-                if (coldRefresh) {
-                    setRefreshSubViewsHidden(sv, YES);
-                    objc_setAssociatedObject(sv, &kColdRefreshHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                } else if (hiddenBefore) {
-                    setRefreshSubViewsHidden(sv, YES);
-                    return;
-                } else {
-                    return;
+            // 冷启动自动刷新期间列表先透明着，等内容位置落好后再显示，避免首帧内容顶到顶栏后面闪一下
+            if (syncPullToRefreshInset(sv, targetTop, NULL)) {
+                if (prevApplied == nil && sv.alpha > 0.01) {
+                    sv.alpha = 0;
+                    __weak UIScrollView *weakSV = sv;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        UIScrollView *strong = weakSV;
+                        if (strong && strong.alpha < 0.01) strong.alpha = 1;
+                    });
                 }
-            } else if (hiddenBefore) {
-                setRefreshSubViewsHidden(sv, NO);
-                objc_setAssociatedObject(sv, &kColdRefreshHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                return;
             }
-            if (fabs(inset.top - targetTop) > 0.5 || insetChanged || (loading && coldRefresh)) {
+            if (sv.alpha < 0.01) sv.alpha = 1;
+            if (fabs(inset.top - targetTop) > 0.5 || insetChanged) {
                 BOOL wasAtTop = (!prevApplied && sv.contentOffset.y <= 2.0)
                     || fabs(sv.contentOffset.y + oldInsetTop) < 2.0
                     || fabs(sv.contentOffset.y + oldAdjTop) < 2.0;
