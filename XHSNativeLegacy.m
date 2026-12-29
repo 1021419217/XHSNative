@@ -1139,10 +1139,15 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                         CGFloat subWidth = CGRectGetWidth(subView.bounds);
                         CGFloat subHeight = CGRectGetHeight(subView.bounds);
                         BOOL fullWidth = channelWidth > 0 && subWidth >= channelWidth - 1;
-                        BOOL plainBackground = fullWidth && !subView.userInteractionEnabled && subView.subviews.count == 0;
-                        BOOL separator = fullWidth && subHeight <= 2;
+                        // 只有明确像「底板」的才藏：毛玻璃、分隔线、铺满整行的纯底色块/图片；
+                        // 自绘文字、装着标签的容器、横向滚动列表一律保留
                         BOOL effect = fullWidth && [subView isKindOfClass:UIVisualEffectView.class];
-                        if ((plainBackground || separator || effect) && subView.alpha > 0) subView.alpha = 0;
+                        BOOL separator = fullWidth && subHeight <= 2;
+                        BOOL imagePlate = fullWidth && [subView isKindOfClass:UIImageView.class];
+                        UIColor *bg = subView.backgroundColor;
+                        BOOL plainColor = fullWidth && !subView.userInteractionEnabled && subView.subviews.count == 0 && subView.layer.contents == nil &&
+                                          bg && ![bg isEqual:UIColor.clearColor];
+                        if ((effect || separator || imagePlate || plainColor) && subView.alpha > 0) subView.alpha = 0;
                     }
                 }
                 CGFloat targetTop = barBottom + channelBarH;
