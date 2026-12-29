@@ -456,7 +456,9 @@ static char kLegacyTabStateKey;
     if (fake.hidden != empty) fake.hidden = empty;
     if (empty) return fake;
 
-    if (below.superview.clipsToBounds)
+    // 个人页顶栏靠 clipsToBounds 把「滚动后才出现」的小头像/标题裁在栏外，这里不能放开裁剪，
+    // 否则顶部会多出一个原本隐藏的小头像
+    if (below.superview.clipsToBounds && ![bar isEqualToString:kXHSNativeBarProfile])
         [XHSNativeViewState setValues:@{@"clipsToBounds": @NO} on:below.superview owner:owner];
     NSArray<UIView *> *siblings = below.superview.subviews;
     NSUInteger index = [siblings indexOfObjectIdenticalTo:below];
@@ -901,8 +903,12 @@ static char kLegacyTabStateKey;
 #pragma mark - 首页延伸 / 二级频道栏 / 悬浮提示
 
 static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView *skip, CGFloat barBottom, CGFloat maxW, UIView *owner) {
+    static char kFloatingPillShiftedKey;
     for (UIView *v in container.subviews) {
         if (v == skip) continue;
+        // 已经让过位的浮层（「刚刚在看的内容」这种提示）之后不再改它的 transform：
+        // 宿主用 transform 做淡出/收起，每次布局都覆盖回去会让提示一直挂在画面上不消退
+        if (objc_getAssociatedObject(v, &kFloatingPillShiftedKey)) continue;
         CGFloat w = CGRectGetWidth(v.bounds);
         CGFloat h = CGRectGetHeight(v.bounds);
         if (!v.hidden && v.alpha > 0.01 && ![v isKindOfClass:UIScrollView.class] && h >= 24 && h <= 56 && w > 60 && w < maxW - 40) {
@@ -910,6 +916,7 @@ static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView 
             CGFloat rootY = [root convertPoint:CGPointMake(0, rawY) fromView:container].y;
             if (rootY < barBottom + 4) {
                 [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(0, barBottom + 8 - rootY)]} on:v owner:owner];
+                objc_setAssociatedObject(v, &kFloatingPillShiftedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 continue;
             }
         }
@@ -1055,20 +1062,26 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
             if (!pager.pagingEnabled) continue;
             CGFloat pageH = CGRectGetHeight(pager.bounds);
             for (UIView *page in pager.subviews) {
+                CGFloat pageW = CGRectGetWidth(page.bounds);
                 UIView *topChannelBar = nil;
                 CGFloat channelBarH = 0;
                 CGFloat channelRawY = 0;
                 for (UIView *item in page.subviews) {
-                    if (item.hidden) continue;
-                    CGFloat rawY = item.center.y - CGRectGetHeight(item.bounds) / 2.0;
+                    if (item.hidden || [item isKindOfClass:UIScrollView.class]) continue;
                     CGFloat h = CGRectGetHeight(item.bounds);
-                    if (![item isKindOfClass:UIScrollView.class] && rawY >= -h - 5 && rawY < 20 && h > 20 && h < 80) {
-                        topChannelBar = item;
-                        channelBarH = h;
-                        channelRawY = rawY;
-                        break;
-                    }
+                    CGFloat w = CGRectGetWidth(item.bounds);
+                    CGFloat rawY = item.center.y - h / 2.0;
+                    if (!(rawY >= -h - 5 && rawY < 20 && h > 20 && h < 80)) continue;
+                    // 二级频道栏（推荐/视频/直播…）是通栏的；「刚刚在看的内容」这类窄浮层不能被当成频道栏
+                    if (pageW > 0 && w < pageW * 0.6) continue;
+                    topChannelBar = item;
+                    channelBarH = h;
+                    channelRawY = rawY;
+                    break;
                 }
+                // 没找到频道栏就不动这一页，直接按小红书原生布局显示；
+                // 否则把页面顶到 0 会把频道栏藏到顶栏后面，并留出一截空白
+                if (!topChannelBar) continue;
                 if (CGRectGetMinY(page.frame) > 1 && fabs(CGRectGetMinY(page.frame) - barBottom) < 20) {
                     CGRect pf = page.frame;
                     pf.origin.y = 0;
@@ -1092,7 +1105,8 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                         CGFloat scrolled = feedSV.contentOffset.y + feedSV.adjustedContentInset.top;
                         if (scrolled <= 2.0) {
                             fold.foldOffset = 0;
-                        } else if (fold.hasLastScrolled) {
+                        } else if (fold.hasLastScrolled && (feedSV.dragging || feedSV.decelerating)) {
+                            // 只在用户自己拖动/惯性滚动时算收起量，避免插件改 inset 引起的布局抖动把频道栏折没
                             CGFloat delta = scrolled - fold.lastScrolled;
                             if (delta > 0 && scrolled > 6.0) {
                                 fold.foldOffset = MIN(channelBarH, fold.foldOffset + delta);
@@ -1103,22 +1117,35 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                         fold.lastScrolled = scrolled;
                         fold.hasLastScrolled = YES;
                     }
-                    CGFloat effectiveFold = MIN(channelBarH, MAX(fold.foldOffset, -MIN(0.0, channelRawY)));
+                    // 收起量只跟用户的滚动有关：静止时（foldOffset=0）频道栏一定完整显示，
+                    // 不再按原始坐标里的负偏移预先折掉，避免新版本把整条分类透明掉
+                    CGFloat effectiveFold = MIN(channelBarH, MAX(0.0, fold.foldOffset));
                     CGFloat progress = channelBarH > 0 ? (effectiveFold / channelBarH) : 0;
                     topChannelBar.alpha = MAX(0.0, 1.0 - progress * 1.25);
                     topChannelBar.userInteractionEnabled = (progress < 0.8);
                     topChannelBar.transform = CGAffineTransformMakeTranslation(0, barBottom - channelRawY - effectiveFold);
                     [XHSNativeHelper clearBackground:topChannelBar];
+                    // 只清掉频道栏自己的通栏底板 / 分隔线 / 毛玻璃底；
+                    // 新版本的频道标签可能直接放在普通容器（UILabel / UIStackView / 横向 UIScrollView）里，
+                    // 不能像以前那样把所有非 UICollectionView 的子视图一律透明掉，否则整条分类会消失
+                    CGFloat channelWidth = CGRectGetWidth(topChannelBar.bounds);
                     for (UIView *subView in topChannelBar.subviews) {
                         if ([subView isKindOfClass:UIButton.class]) {
                             [XHSNativeHelper clearBackground:subView];
-                        } else if (![subView isKindOfClass:UICollectionView.class] && subView.alpha > 0) {
-                            subView.alpha = 0;
+                            continue;
                         }
+                        if ([subView isKindOfClass:UICollectionView.class] || [subView isKindOfClass:UIScrollView.class] ||
+                            [subView isKindOfClass:UILabel.class]) continue;
+                        CGFloat subWidth = CGRectGetWidth(subView.bounds);
+                        CGFloat subHeight = CGRectGetHeight(subView.bounds);
+                        BOOL fullWidth = channelWidth > 0 && subWidth >= channelWidth - 1;
+                        BOOL plainBackground = fullWidth && !subView.userInteractionEnabled && subView.subviews.count == 0;
+                        BOOL separator = fullWidth && subHeight <= 2;
+                        BOOL effect = fullWidth && [subView isKindOfClass:UIVisualEffectView.class];
+                        if ((plainBackground || separator || effect) && subView.alpha > 0) subView.alpha = 0;
                     }
                 }
                 CGFloat targetTop = barBottom + channelBarH;
-                CGFloat pageW = CGRectGetWidth(page.bounds);
                 adjustFloatingPillsUnderBar(page, root, topChannelBar, targetTop, pageW, naviBar);
                 for (UIView *item in page.subviews) {
                     if (item == topChannelBar) continue;
@@ -1578,7 +1605,15 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
                 [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(shiftLeft, 0)]} on:rightBox owner:bar];
             }
         }
-        [self plateOn:bar key:&kSearchInputGlassKey below:inputAnchor frame:inputFrame bar:kXHSNativeBarSearch];
+        // 仿玻璃胶囊比输入容器往左多包 9pt、往右多包 2pt，给文字和光标留出内边距；
+        // 否则编辑时光标正好压在胶囊左侧圆角上，看起来像跑出了搜索栏
+        CGRect glassFrame = inputFrame;
+        glassFrame.origin.x -= 9;
+        glassFrame.size.width += 11;
+        if (!CGRectIsEmpty(circle)) glassFrame.origin.x = MAX(CGRectGetMinX(glassFrame), CGRectGetMaxX(circle) + 4);
+        if (!CGRectIsEmpty(pill)) glassFrame.size.width = MIN(CGRectGetMaxX(glassFrame), CGRectGetMinX(pill) - 4) - CGRectGetMinX(glassFrame);
+        if (CGRectGetWidth(glassFrame) < 40) glassFrame = inputFrame;
+        [self plateOn:bar key:&kSearchInputGlassKey below:inputAnchor frame:glassFrame bar:kXHSNativeBarSearch];
     } else {
         ((UIView *)objc_getAssociatedObject(bar, &kSearchInputGlassKey)).hidden = YES;
     }
