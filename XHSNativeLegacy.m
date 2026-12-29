@@ -1089,22 +1089,6 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
     [XHSNativeHelper plateOn:bar key:&kButtonKey below:button frame:[XHSNativeHelper isVisible:button] ? button.frame : CGRectZero bar:kXHSNativeBarHome].alpha = button.alpha;
 }
 
-// 首页列表是否正在自动刷新加载（XYPullToRefreshView 动画中）。
-// 加载期间不能改页面几何或列表偏移：那会干扰宿主刷新收尾，把「刚刚在看的内容」提示条顶到灵动岛。
-static BOOL isHomeFeedRefreshing(UIScrollView *sv, CGFloat targetTop) {
-    if (!sv) return NO;
-    for (UIView *sub in sv.subviews) {
-        if ([sub respondsToSelector:@selector(originalTopInset)] && [sub respondsToSelector:@selector(isAnimating)]) {
-            if (((BOOL (*)(id, SEL))objc_msgSend)(sub, @selector(isAnimating))) return YES;
-            if ([sub respondsToSelector:@selector(state)]) {
-                NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(sub, @selector(state));
-                if (st >= 2 && sv.contentInset.top > targetTop + 10) return YES;
-            }
-        }
-    }
-    return NO;
-}
-
 + (void)extendHomeFeedUnderNaviBar:(UIView *)naviBar {
     static BOOL extending;
     if (!naviBar.superview || extending) return;
@@ -1157,11 +1141,7 @@ static BOOL isHomeFeedRefreshing(UIScrollView *sv, CGFloat targetTop) {
                 if (!topChannelBar) continue;
                 // 冷启动首页自动刷新还没结束时，先保持页面原生位置（视觉上内容本来就已经在分类栏下方），
                 // 等刷新结束再一次性上移页面并落好列表 inset：不碰刷新状态、不闪、提示条位置也正常
-                CGFloat targetTop = barBottom + channelBarH;
-                UIScrollView *earlyFeed = findActiveFeedScrollView(page);
-                // 列表还没加进来时也要先等：先别上移页面，否则列表进窗口后正逢刷新会被宿主按原生基准摆到顶栏后面
-                BOOL feedLoading = (earlyFeed == nil) || isHomeFeedRefreshing(earlyFeed, targetTop);
-                if (!feedLoading && CGRectGetMinY(page.frame) > 1 && fabs(CGRectGetMinY(page.frame) - barBottom) < 20) {
+                if (CGRectGetMinY(page.frame) > 1 && fabs(CGRectGetMinY(page.frame) - barBottom) < 20) {
                     CGRect pf = page.frame;
                     pf.origin.y = 0;
                     pf.size.height = pageH;
@@ -1198,13 +1178,11 @@ static BOOL isHomeFeedRefreshing(UIScrollView *sv, CGFloat targetTop) {
                     }
                     // 收起量只跟用户的滚动有关：静止时（foldOffset=0）频道栏一定完整显示，
                     // 不再按原始坐标里的负偏移预先折掉，避免新版本把整条分类透明掉
-                    CGFloat effectiveFold = feedLoading ? 0 : MIN(channelBarH, MAX(0.0, fold.foldOffset));
+                    CGFloat effectiveFold = MIN(channelBarH, MAX(0.0, fold.foldOffset));
                     CGFloat progress = channelBarH > 0 ? (effectiveFold / channelBarH) : 0;
-                    if (!feedLoading) {
-                        topChannelBar.alpha = MAX(0.0, 1.0 - progress * 1.25);
-                        topChannelBar.userInteractionEnabled = (progress < 0.8);
-                        topChannelBar.transform = CGAffineTransformMakeTranslation(0, barBottom - channelRawY - effectiveFold);
-                    }
+                    topChannelBar.alpha = MAX(0.0, 1.0 - progress * 1.25);
+                    topChannelBar.userInteractionEnabled = (progress < 0.8);
+                    topChannelBar.transform = CGAffineTransformMakeTranslation(0, barBottom - channelRawY - effectiveFold);
                     [XHSNativeHelper clearBackground:topChannelBar];
                     // 只清掉频道栏自己的通栏底板 / 分隔线 / 毛玻璃底；
                     // 新版本的频道标签可能直接放在普通容器（UILabel / UIStackView / 横向 UIScrollView）里，
@@ -1231,13 +1209,14 @@ static BOOL isHomeFeedRefreshing(UIScrollView *sv, CGFloat targetTop) {
                         if ((effect || separator || imagePlate || plainColor) && subView.alpha > 0) subView.alpha = 0;
                     }
                 }
-                if (!feedLoading) adjustFloatingPillsUnderBar(page, root, topChannelBar, targetTop, pageW, naviBar);
+                CGFloat targetTop = barBottom + channelBarH;
+                adjustFloatingPillsUnderBar(page, root, topChannelBar, targetTop, pageW, naviBar);
                 for (UIView *item in page.subviews) {
                     if (item == topChannelBar) continue;
                     if (CGRectGetMinY(item.frame) < 0 && CGRectGetMaxY(item.frame) <= 1 && !item.subviews.count && item.alpha > 0) {
                         item.alpha = 0;
                     }
-                    if (topChannelBar && !feedLoading && CGRectGetMinY(item.frame) > 1 && CGRectGetMinY(item.frame) <= channelBarH + 20 && CGRectGetHeight(item.frame) > pageH * 0.5) {
+                    if (topChannelBar && CGRectGetMinY(item.frame) > 1 && CGRectGetMinY(item.frame) <= channelBarH + 20 && CGRectGetHeight(item.frame) > pageH * 0.5) {
                         if (!item.translatesAutoresizingMaskIntoConstraints) {
                             for (NSLayoutConstraint *c in page.constraints) {
                                 if (c.firstItem == item && c.firstAttribute == NSLayoutAttributeTop) {
@@ -1254,14 +1233,14 @@ static BOOL isHomeFeedRefreshing(UIScrollView *sv, CGFloat targetTop) {
                         sf.size.height = pageH;
                         item.frame = sf;
                     }
-                    if (!feedLoading) adjustFloatingPillsUnderBar(item, root, nil, targetTop, pageW, naviBar);
-                    if (!feedLoading && [item.subviews.firstObject isKindOfClass:UIScrollView.class]) {
+                    adjustFloatingPillsUnderBar(item, root, nil, targetTop, pageW, naviBar);
+                    if ([item.subviews.firstObject isKindOfClass:UIScrollView.class]) {
                         UIScrollView *innerPager = (UIScrollView *)item.subviews.firstObject;
                         for (UIView *subPage in innerPager.subviews) {
                             adjustFloatingPillsUnderBar(subPage, root, nil, targetTop, pageW, naviBar);
                         }
                     }
-                    if (!feedLoading) applyHomeTopInset(item, targetTop, safeBottom);
+                    applyHomeTopInset(item, targetTop, safeBottom);
                 }
             }
         }
