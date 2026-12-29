@@ -1,0 +1,57 @@
+name: Build26Large
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-large
+    timeout-minutes: 40
+    env:
+      THEOS: ${{ github.workspace }}/.toolchain/theos
+      THEOS_REV: 958fea4f779943505b15b93c88bb4db8d97b346d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Theos
+        id: theos
+        uses: actions/cache@v4
+        with:
+          path: .toolchain/theos
+          key: theos-${{ runner.os }}-${{ runner.arch }}-${{ env.THEOS_REV }}
+
+      - name: Get Theos
+        if: steps.theos.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: roothide/theos
+          ref: ${{ env.THEOS_REV }}
+          path: .toolchain/theos
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build dylib
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" TARGET_CODESIGN=codesign TARGET_CODESIGN_FLAGS="-s -"
+          ls -la packages
+          xcrun lipo packages/XHSNative-*.dylib -verify_arch arm64
+
+      - name: Test
+        run: tests/run-tests.sh
+
+      - name: Skip deb (brew dpkg is slow)
+        run: echo "dylib built, skip deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XHSNative-1.9.1-dylib
+          path: packages/XHSNative-*.dylib
+          if-no-files-found: error
