@@ -975,7 +975,9 @@ static UIView *findRecentPillIn(UIView *root, NSInteger depth, CGFloat maxWidth)
 
 // 把「刚刚在看的内容」提示条放到分类栏下方 8pt，并接上快速自动淡出。
 // 用实际显示位置（含现有 transform）判断，已经到位就不动它。
-static void fixRecentPillLocation(UIView *window, CGFloat targetTop) {
+// 注意：宿主刷新收尾/入场动画会不断重写它的 transform 或重新布局，
+// 单次写入会被覆盖，所以除了布局时调用，外面还有一个短时定时器持续纠位。
+static void fixRecentPillInWindow(UIWindow *window, CGFloat targetTop) {
     if (!window) return;
     CGFloat winW = CGRectGetWidth(window.bounds);
     UIView *pill = findRecentPillIn(window, 0, MAX(120, winW * 0.8));
@@ -988,6 +990,39 @@ static void fixRecentPillLocation(UIView *window, CGFloat targetTop) {
     CGAffineTransform t = pill.transform;
     t.ty += delta;
     pill.transform = t;
+}
+
+static void fixRecentPillInAllWindows(CGFloat targetTop) {
+    NSMutableArray<UIWindow *> *wins = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) [wins addObject:w];
+    }
+    if (!wins.count) {
+        for (UIWindow *w in UIApplication.sharedApplication.windows) [wins addObject:w];
+    }
+    for (UIWindow *w in wins) fixRecentPillInWindow(w, targetTop);
+}
+
+static CGFloat gRecentPillTargetTop = 0;
+static NSTimer *gRecentPillTimer = nil;
+static NSInteger gRecentPillTicks = 0;
+
+// 提示条出现后主人自己会先做一段动画，布局钩子不一定每次都赶得上；
+// 启动一个 30ms 的短时定时器持续把位置钉回分类栏下方，并顺带接上自动淡出。
+static void ensureRecentPillWatcher(CGFloat targetTop) {
+    gRecentPillTargetTop = targetTop;
+    if (gRecentPillTimer) return;
+    gRecentPillTicks = 0;
+    gRecentPillTimer = [NSTimer scheduledTimerWithTimeInterval:0.03 repeats:YES block:^(NSTimer *timer) {
+        gRecentPillTicks++;
+        if (gRecentPillTargetTop > 0) fixRecentPillInAllWindows(gRecentPillTargetTop);
+        if (gRecentPillTicks > 220) {  // 约 6.5 秒
+            [timer invalidate];
+            gRecentPillTimer = nil;
+            gRecentPillTicks = 0;
+        }
+    }];
 }
 
 static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView *skip, CGFloat barBottom, CGFloat maxW, UIView *owner) {
@@ -1248,7 +1283,8 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     }
                 }
                 CGFloat targetTop = barBottom + channelBarH;
-                fixRecentPillLocation(root.window, targetTop);
+                ensureRecentPillWatcher(targetTop);
+                fixRecentPillInAllWindows(targetTop);
                 adjustFloatingPillsUnderBar(page, root, topChannelBar, targetTop, pageW, naviBar);
                 for (UIView *item in page.subviews) {
                     if (item == topChannelBar) continue;
