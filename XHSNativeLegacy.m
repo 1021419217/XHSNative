@@ -957,25 +957,29 @@ static void scheduleRecentPillAutoHide(UIView *pill) {
 }
 
 static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView *skip, CGFloat barBottom, CGFloat maxW, UIView *owner) {
-    static char kFloatingPillShiftedKey;
     for (UIView *v in container.subviews) {
         if (v == skip) continue;
         CGFloat w = CGRectGetWidth(v.bounds);
         CGFloat h = CGRectGetHeight(v.bounds);
         BOOL pillLike = !v.hidden && v.alpha > 0.01 && ![v isKindOfClass:UIScrollView.class] && h >= 24 && h <= 56 && w > 60 && w < maxW - 40;
-        if (pillLike && viewMentionsRecentPill(v, 0)) scheduleRecentPillAutoHide(v);
-        // 已经让过位的浮层之后不再改它的 transform，交给宿主/上面的定时淡出处理
-        if (objc_getAssociatedObject(v, &kFloatingPillShiftedKey)) continue;
+        BOOL recent = viewMentionsRecentPill(v, 0);
         if (pillLike) {
-            CGFloat rawY = v.center.y - h / 2.0;
-            CGFloat rootY = [root convertPoint:CGPointMake(0, rawY) fromView:container].y;
-            if (rootY < barBottom + 4) {
-                [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(0, barBottom + 8 - rootY)]} on:v owner:owner];
-                objc_setAssociatedObject(v, &kFloatingPillShiftedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                continue;
+            if (recent) scheduleRecentPillAutoHide(v);
+            // 让它待在分类栏正下方；宿主有时会把它重新摆到状态栏/灵动岛位置，这里每次布局都拉回来
+            CGRect actual = [root convertRect:v.bounds fromView:v];
+            CGFloat top = CGRectGetMinY(actual);
+            CGFloat wanted = barBottom + 8;
+            if (top < barBottom + 1 || top > barBottom + 28) {
+                CGAffineTransform t = v.transform;
+                if (fabs(t.a - 1) < 0.001 && fabs(t.d - 1) < 0.001 && fabs(t.b) < 0.001 && fabs(t.c) < 0.001) {
+                    t.tx = 0;
+                    t.ty += wanted - top;
+                    [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:t]} on:v owner:owner];
+                }
             }
+            continue;
         }
-        [XHSNativeViewState restoreProperties:@[@"transform"] on:v owner:owner];
+        if (!recent) [XHSNativeViewState restoreProperties:@[@"transform"] on:v owner:owner];
     }
 }
 
@@ -1019,8 +1023,26 @@ static BOOL syncPullToRefreshInset(UIScrollView *sv, CGFloat targetTop, CGFloat 
     return loading;
 }
 
+static BOOL isRefreshSubView(UIView *view) {
+    return [view respondsToSelector:NSSelectorFromString(@"originalTopInset")] &&
+           [view respondsToSelector:NSSelectorFromString(@"setOriginalTopInset:")];
+}
+
+// 只挪刷新头的 transform（移出列表可视区被裁剪掉），不碰 alpha/hidden，
+// 避免宿主自己收起刷新头用的是 alpha 时被我们恢复成可见
+static void setRefreshSubViewsHidden(UIScrollView *sv, BOOL hidden) {
+    for (UIView *sub in sv.subviews) {
+        if (!isRefreshSubView(sub)) continue;
+        if (hidden) {
+            [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(0, -240)]} on:sub owner:sv];
+        } else {
+            [XHSNativeViewState restoreProperties:@[@"transform"] on:sub owner:sv];
+        }
+    }
+}
+
 static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBottom) {
-    static char kAppliedHomeTopKey;
+    static char kAppliedHomeTopKey, kColdRefreshHiddenKey;
     if ([view isKindOfClass:UIScrollView.class]) {
         UIScrollView *sv = (UIScrollView *)view;
         if (CGRectGetHeight(sv.bounds) < 200) return;
@@ -1040,13 +1062,28 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     insetChanged = YES;
                 }
             }
-            // 先同步 XYPullToRefreshView.originalTopInset；之后刷新加载中不改写 contentInset，
+            // 先同步 XYPullToRefreshView.originalTopInset。刷新加载中绝不改写 contentInset，
             // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204。
-            // 但冷启动第一次（prevApplied 为空）即使正在刷新也要先落好顶部 offset，否则首帧内容会顶到顶栏后面，
-            // 等刷新结束才跳到正确位置，看起来就是打开时闪一下
-            BOOL firstApply = (prevApplied == nil);
-            if (syncPullToRefreshInset(sv, targetTop, NULL) && !firstApply) return;
-            if (fabs(inset.top - targetTop) > 0.5 || insetChanged) {
+            // 例外：冷启动自动刷新时（首次布局）必须先把顶部 inset/offset 落好，否则首帧内容会顶到顶栏后面、
+            // 等刷新结束才跳到正确位置（就是打开时闪一下）。这时把刷新头透明掉，用户看不到转圈，内容位置也一步到位。
+            BOOL loading = syncPullToRefreshInset(sv, targetTop, NULL);
+            BOOL coldRefresh = (prevApplied == nil) && sv.contentOffset.y <= 2.0;
+            BOOL hiddenBefore = [objc_getAssociatedObject(sv, &kColdRefreshHiddenKey) boolValue];
+            if (loading) {
+                if (coldRefresh) {
+                    setRefreshSubViewsHidden(sv, YES);
+                    objc_setAssociatedObject(sv, &kColdRefreshHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                } else if (hiddenBefore) {
+                    setRefreshSubViewsHidden(sv, YES);
+                    return;
+                } else {
+                    return;
+                }
+            } else if (hiddenBefore) {
+                setRefreshSubViewsHidden(sv, NO);
+                objc_setAssociatedObject(sv, &kColdRefreshHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (fabs(inset.top - targetTop) > 0.5 || insetChanged || (loading && coldRefresh)) {
                 BOOL wasAtTop = (!prevApplied && sv.contentOffset.y <= 2.0)
                     || fabs(sv.contentOffset.y + oldInsetTop) < 2.0
                     || fabs(sv.contentOffset.y + oldAdjTop) < 2.0;
@@ -1534,6 +1571,15 @@ static UIView *topDirectSubviewInBar(UIView *view, UIView *bar) {
     return cur.superview == bar ? cur : nil;
 }
 
+static UIView *firstTextInputIn(UIView *root) {
+    for (UIView *sub in root.subviews) {
+        if ([sub isKindOfClass:UITextField.class] || [sub isKindOfClass:UITextView.class]) return sub;
+        UIView *found = firstTextInputIn(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static BOOL isSearchBarInSearchNavigation(UIView *bar) {
     Class searchNavCls = objc_getClass("XYPHSearchNavigationViewController");
     for (UIResponder *r = bar; r; r = r.nextResponder) {
@@ -1551,7 +1597,7 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
     // 在原生 layoutSubviews 前拉开返回按钮与输入容器间距（默认 6 -> 22），
     // 让宿主自行右移输入框、占位符与光标，从根源消除左侧圆形玻璃（x=8..52）与输入框胶囊（x=60..）的重叠
     if ([bar respondsToSelector:@selector(backButtonSpacing)] && [bar respondsToSelector:@selector(setBackButtonSpacing:)]) {
-        [XHSNativeViewState setValues:@{@"backButtonSpacing": @34} on:bar owner:bar];
+        [XHSNativeViewState setValues:@{@"backButtonSpacing": @22} on:bar owner:bar];
     }
 }
 
@@ -1668,8 +1714,13 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
                 [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(shiftLeft, 0)]} on:rightBox owner:bar];
             }
         }
-        // 输入框实际文字/光标起点比输入容器还要靠左约 10pt，仿玻璃胶囊必须往左多包一截才包得住它们：
-        // 左边留 20pt（有返回圆钮时让到圆钮右侧 4pt 为止），右边留 2pt，光标和文字才有正常内边距
+        // 真正的输入框（UITextField）比玻璃用的容器更靠左，直接把输入框整体右移 10pt，
+        // 光标、占位文字跟着一起进到胶囊里面，不再贴着左边圆角
+        UIView *textInput = firstTextInputIn(inputHost ?: bar);
+        if (textInput) {
+            [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(10, 0)]} on:textInput owner:bar];
+        }
+        // 仿玻璃胶囊左边留 20pt（有返回圆钮时让到圆钮右侧 4pt 为止），右边留 2pt
         CGFloat leftEdge = CGRectGetMinX(inputFrame) - (CGRectIsEmpty(circle) ? 12 : 20);
         CGFloat rightEdge = CGRectGetMaxX(inputFrame) + 2;
         if (!CGRectIsEmpty(circle)) leftEdge = MAX(leftEdge, CGRectGetMaxX(circle) + 4);
