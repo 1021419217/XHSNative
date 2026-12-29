@@ -1091,11 +1091,15 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
 
 // 首页列表是否正在自动刷新加载（XYPullToRefreshView 动画中）。
 // 加载期间不能改页面几何或列表偏移：那会干扰宿主刷新收尾，把「刚刚在看的内容」提示条顶到灵动岛。
-static BOOL isHomeFeedRefreshing(UIScrollView *sv) {
+static BOOL isHomeFeedRefreshing(UIScrollView *sv, CGFloat targetTop) {
     if (!sv) return NO;
     for (UIView *sub in sv.subviews) {
         if ([sub respondsToSelector:@selector(originalTopInset)] && [sub respondsToSelector:@selector(isAnimating)]) {
             if (((BOOL (*)(id, SEL))objc_msgSend)(sub, @selector(isAnimating))) return YES;
+            if ([sub respondsToSelector:@selector(state)]) {
+                NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(sub, @selector(state));
+                if (st >= 2 && sv.contentInset.top > targetTop + 10) return YES;
+            }
         }
     }
     return NO;
@@ -1153,8 +1157,10 @@ static BOOL isHomeFeedRefreshing(UIScrollView *sv) {
                 if (!topChannelBar) continue;
                 // 冷启动首页自动刷新还没结束时，先保持页面原生位置（视觉上内容本来就已经在分类栏下方），
                 // 等刷新结束再一次性上移页面并落好列表 inset：不碰刷新状态、不闪、提示条位置也正常
+                CGFloat targetTop = barBottom + channelBarH;
                 UIScrollView *earlyFeed = findActiveFeedScrollView(page);
-                BOOL feedLoading = isHomeFeedRefreshing(earlyFeed);
+                // 列表还没加进来时也要先等：先别上移页面，否则列表进窗口后正逢刷新会被宿主按原生基准摆到顶栏后面
+                BOOL feedLoading = (earlyFeed == nil) || isHomeFeedRefreshing(earlyFeed, targetTop);
                 if (!feedLoading && CGRectGetMinY(page.frame) > 1 && fabs(CGRectGetMinY(page.frame) - barBottom) < 20) {
                     CGRect pf = page.frame;
                     pf.origin.y = 0;
@@ -1225,7 +1231,6 @@ static BOOL isHomeFeedRefreshing(UIScrollView *sv) {
                         if ((effect || separator || imagePlate || plainColor) && subView.alpha > 0) subView.alpha = 0;
                     }
                 }
-                CGFloat targetTop = barBottom + channelBarH;
                 if (!feedLoading) adjustFloatingPillsUnderBar(page, root, topChannelBar, targetTop, pageW, naviBar);
                 for (UIView *item in page.subviews) {
                     if (item == topChannelBar) continue;
