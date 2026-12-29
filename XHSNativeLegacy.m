@@ -1434,8 +1434,8 @@ static UIView *visibleTextInputIn(UIView *bar) {
 
 // 搜索框的占位文字是独立 label（不在输入框内部），输入框右移时占位文字要一起移，
 // 否则光标会压到第一个字上。这里在整棵搜索栏里找输入框左侧的可见文字 label：
-// 不在输入框里的占位 label 移 14pt（比输入框多 4pt 留出光标和文字之间的间隙），
-// 输入框内部的 label 额外补 4pt（加上输入框自身的 10pt，合计也是 14pt）。
+// 占位 label 只需比输入框多 4pt 留出光标和文字间隙；输入框本身不再额外右移，
+// 光标距胶囊左约 16pt（含 backButtonSpacing 收敛后的原生位移），与官方接近。
 static void collectSearchLabels(UIView *root, NSMutableArray<UILabel *> *out) {
     for (UIView *sub in root.subviews) {
         if ([sub isKindOfClass:UILabel.class]) [out addObject:(UILabel *)sub];
@@ -1482,10 +1482,10 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
         [XHSNativeViewState restoreOwner:bar];
         return;
     }
-    // 在原生 layoutSubviews 前拉开返回按钮与输入容器间距（默认 6 -> 22），
+    // 在原生 layoutSubviews 前适度拉开返回按钮与输入容器间距（默认 6 -> 12），
     // 让宿主自行右移输入框、占位符与光标，从根源消除左侧圆形玻璃（x=8..52）与输入框胶囊（x=60..）的重叠
     if ([bar respondsToSelector:@selector(backButtonSpacing)] && [bar respondsToSelector:@selector(setBackButtonSpacing:)]) {
-        [XHSNativeViewState setValues:@{@"backButtonSpacing": @22} on:bar owner:bar];
+        [XHSNativeViewState setValues:@{@"backButtonSpacing": @12} on:bar owner:bar];
     }
 }
 
@@ -1602,12 +1602,12 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
                 [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(shiftLeft, 0)]} on:rightBox owner:bar];
             }
         }
-        // 真正的输入框（UITextField）比玻璃用的容器更靠左，直接把输入框整体右移 10pt，
-        // 光标、占位文字跟着一起进到胶囊里面，不再贴着左边圆角
+        // 收敛早期为修「光标超出/压字」加的额外右移：backButtonSpacing 已让宿主把输入框推入胶囊，
+        // 这里不再右移输入框，只给占位/输入文字补 4pt 间隙，光标与文字距胶囊左约 16pt，不再显得靠后
         UIView *textInput = visibleTextInputIn(bar);
         if (textInput) {
-            [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(10, 0)]} on:textInput owner:bar];
-            shiftPlaceholderLabels(bar, textInput, 10);
+            [XHSNativeViewState restoreProperties:@[@"transform"] on:textInput owner:bar];
+            shiftPlaceholderLabels(bar, textInput, 0);
         }
         // 仿玻璃胶囊左边留 20pt（有返回圆钮时让到圆钮右侧 4pt 为止），右边留 2pt
         CGFloat leftEdge = CGRectGetMinX(inputFrame) - (CGRectIsEmpty(circle) ? 12 : 20);
