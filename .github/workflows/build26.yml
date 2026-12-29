@@ -47,23 +47,11 @@ jobs:
       - name: Test
         run: tests/run-tests.sh
 
-      - name: Build deb
-        run: |
-          command -v dpkg-deb >/dev/null || brew install dpkg
-          mkdir -p out
-          cp packages/XHSNative-*.dylib out/
-          for scheme in rootless roothide; do
-            rm -rf .theos
-            make package -j"$(sysctl -n hw.ncpu)" FINALPACKAGE=1 SCHEME=$scheme TARGET_CODESIGN=codesign TARGET_CODESIGN_FLAGS="-s -"
-            cp packages/*.deb out/
-          done
-          ls -la out
-          test "$(ls out/*.deb | wc -l)" -eq 2
+      - name: Skip deb (brew dpkg is slow)
+        run: echo "dylib built, skip deb"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: XHSNative-1.9.1
-          path: |
-            packages/XHSNative-*.dylib
-            out/*
-          if-no-files-found: warn
+          name: XHSNative-1.9.1-dylib
+          path: packages/XHSNative-*.dylib
+          if-no-files-found: error
