@@ -1040,9 +1040,12 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     insetChanged = YES;
                 }
             }
-            // 先同步 XYPullToRefreshView.originalTopInset；刷新加载中绝不改写 contentInset，
-            // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204
-            if (syncPullToRefreshInset(sv, targetTop, NULL)) return;
+            // 先同步 XYPullToRefreshView.originalTopInset；之后刷新加载中不改写 contentInset，
+            // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204。
+            // 但冷启动第一次（prevApplied 为空）即使正在刷新也要先落好顶部 offset，否则首帧内容会顶到顶栏后面，
+            // 等刷新结束才跳到正确位置，看起来就是打开时闪一下
+            BOOL firstApply = (prevApplied == nil);
+            if (syncPullToRefreshInset(sv, targetTop, NULL) && !firstApply) return;
             if (fabs(inset.top - targetTop) > 0.5 || insetChanged) {
                 BOOL wasAtTop = (!prevApplied && sv.contentOffset.y <= 2.0)
                     || fabs(sv.contentOffset.y + oldInsetTop) < 2.0
@@ -1548,7 +1551,7 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
     // 在原生 layoutSubviews 前拉开返回按钮与输入容器间距（默认 6 -> 22），
     // 让宿主自行右移输入框、占位符与光标，从根源消除左侧圆形玻璃（x=8..52）与输入框胶囊（x=60..）的重叠
     if ([bar respondsToSelector:@selector(backButtonSpacing)] && [bar respondsToSelector:@selector(setBackButtonSpacing:)]) {
-        [XHSNativeViewState setValues:@{@"backButtonSpacing": @22} on:bar owner:bar];
+        [XHSNativeViewState setValues:@{@"backButtonSpacing": @34} on:bar owner:bar];
     }
 }
 
