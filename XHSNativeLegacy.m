@@ -965,17 +965,13 @@ static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView 
         BOOL recent = viewMentionsRecentPill(v, 0);
         if (pillLike) {
             if (recent) scheduleRecentPillAutoHide(v);
-            // 让它待在分类栏正下方；宿主有时会把它重新摆到状态栏/灵动岛位置，这里每次布局都拉回来
-            CGRect actual = [root convertRect:v.bounds fromView:v];
-            CGFloat top = CGRectGetMinY(actual);
-            CGFloat wanted = barBottom + 8;
-            if (top < barBottom + 1 || top > barBottom + 28) {
-                CGAffineTransform t = v.transform;
-                if (fabs(t.a - 1) < 0.001 && fabs(t.d - 1) < 0.001 && fabs(t.b) < 0.001 && fabs(t.c) < 0.001) {
-                    t.tx = 0;
-                    t.ty += wanted - top;
-                    [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:t]} on:v owner:owner];
-                }
+            // 用不受 transform 影响的 center 算它在正常页面布局里的位置；
+            // 只要不在分类栏正下方（比如宿主把它摆到了状态栏/灵动岛，或者它自己带 transform 动画），
+            // 就直接写一个绝对 transform 把它放到分类栏下方 8pt 处
+            CGFloat rawY = v.center.y - h / 2.0;
+            CGFloat rootY = [root convertPoint:CGPointMake(0, rawY) fromView:container].y;
+            if (rootY < barBottom + 1 || rootY > barBottom + 28) {
+                [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(0, barBottom + 8 - rootY)]} on:v owner:owner];
             }
             continue;
         }
@@ -1028,15 +1024,15 @@ static BOOL isRefreshSubView(UIView *view) {
            [view respondsToSelector:NSSelectorFromString(@"setOriginalTopInset:")];
 }
 
-// 只挪刷新头的 transform（移出列表可视区被裁剪掉），不碰 alpha/hidden，
-// 避免宿主自己收起刷新头用的是 alpha 时被我们恢复成可见
+// 冷启动自动刷新那一下：把刷新头先藏起来（宿主可能会在动画里不断改它的 transform，所以用 hidden 最稳）。
+// 结束时只撤销我们的 hidden 覆盖，不碰 alpha/transform，宿主自己怎么收起刷新头照旧。
 static void setRefreshSubViewsHidden(UIScrollView *sv, BOOL hidden) {
     for (UIView *sub in sv.subviews) {
         if (!isRefreshSubView(sub)) continue;
         if (hidden) {
-            [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(0, -240)]} on:sub owner:sv];
+            [XHSNativeViewState setValues:@{@"hidden": @YES} on:sub owner:sv];
         } else {
-            [XHSNativeViewState restoreProperties:@[@"transform"] on:sub owner:sv];
+            [XHSNativeViewState restoreProperties:@[@"hidden"] on:sub owner:sv];
         }
     }
 }
@@ -1571,13 +1567,30 @@ static UIView *topDirectSubviewInBar(UIView *view, UIView *bar) {
     return cur.superview == bar ? cur : nil;
 }
 
-static UIView *firstTextInputIn(UIView *root) {
+static void collectTextInputsIn(UIView *root, NSMutableArray<UIView *> *out) {
     for (UIView *sub in root.subviews) {
-        if ([sub isKindOfClass:UITextField.class] || [sub isKindOfClass:UITextView.class]) return sub;
-        UIView *found = firstTextInputIn(sub);
-        if (found) return found;
+        if ([sub isKindOfClass:UITextField.class] || [sub isKindOfClass:UITextView.class]) [out addObject:sub];
+        collectTextInputsIn(sub, out);
     }
-    return nil;
+}
+
+// 搜索栏里真正接收输入的那个输入框（排除隐藏/零尺寸的占位控件）
+static UIView *visibleTextInputIn(UIView *bar) {
+    NSMutableArray<UIView *> *inputs = [NSMutableArray array];
+    collectTextInputsIn(bar, inputs);
+    UIView *best = nil;
+    CGFloat bestWidth = 0;
+    for (UIView *input in inputs) {
+        if (input.hidden || input.alpha < 0.01) continue;
+        CGFloat width = CGRectGetWidth(input.bounds);
+        if (width < 40 || CGRectGetHeight(input.bounds) < 10) continue;
+        if (!input.window) continue;
+        if (width > bestWidth) {
+            bestWidth = width;
+            best = input;
+        }
+    }
+    return best;
 }
 
 static BOOL isSearchBarInSearchNavigation(UIView *bar) {
@@ -1716,7 +1729,7 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
         }
         // 真正的输入框（UITextField）比玻璃用的容器更靠左，直接把输入框整体右移 10pt，
         // 光标、占位文字跟着一起进到胶囊里面，不再贴着左边圆角
-        UIView *textInput = firstTextInputIn(inputHost ?: bar);
+        UIView *textInput = visibleTextInputIn(bar);
         if (textInput) {
             [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(10, 0)]} on:textInput owner:bar];
         }
