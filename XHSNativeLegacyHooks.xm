@@ -204,6 +204,24 @@ static char kPreviousPageKey;
 
 #pragma mark - 首页
 
+// 首页控制器布局/显示完成后再补一次：冷启动时首轮布局可能早于内容列表就绪，
+// 让首帧就落到最终位置（列表压在顶栏下面、分类栏完整显示）
+%hook XYMHomeViewController
+
+- (void)viewDidLayoutSubviews {
+    %orig;
+    UIView *homeBar = XHSNativeConfig.shared.homeBar;
+    if (homeBar && homeBar.window && homeBar.superview) [XHSNativeLegacy extendHomeFeedUnderNaviBar:homeBar];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    UIView *homeBar = XHSNativeConfig.shared.homeBar;
+    if (homeBar && homeBar.window && homeBar.superview) [XHSNativeLegacy extendHomeFeedUnderNaviBar:homeBar];
+}
+
+%end
+
 // 左右切频道时把新出现的列表也拉到顶栏下面
 %hook XYPageScrollView
 

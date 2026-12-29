@@ -902,16 +902,71 @@ static char kLegacyTabStateKey;
 
 #pragma mark - 首页延伸 / 二级频道栏 / 悬浮提示
 
+static char kRecentPillHideStateKey;
+
+static BOOL viewMentionsRecentPill(UIView *view, NSInteger depth) {
+    if (depth > 5) return NO;
+    if ([view isKindOfClass:UILabel.class]) {
+        NSString *text = ((UILabel *)view).text;
+        if ([text isKindOfClass:NSString.class] && [text containsString:@"刚刚在看"]) return YES;
+    }
+    if ([view isKindOfClass:UIButton.class]) {
+        UIButton *button = (UIButton *)view;
+        NSString *title = [button titleForState:UIControlStateNormal];
+        if ([title isKindOfClass:NSString.class] && [title containsString:@"刚刚在看"]) return YES;
+        title = [button attributedTitleForState:UIControlStateNormal].string;
+        if ([title isKindOfClass:NSString.class] && [title containsString:@"刚刚在看"]) return YES;
+    }
+    for (UIView *sub in view.subviews) {
+        if (viewMentionsRecentPill(sub, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+// 「刚刚在看的内容」原本几秒后会自己淡出；插件把页面整体上移后会给它让一次位，
+// 这会打断宿主自己的收起流程，结果只能等用户滑一下才消失。这里给它补一个 2.5 秒后的淡出。
+static void scheduleRecentPillAutoHide(UIView *pill) {
+    BOOL visible = !pill.hidden && pill.alpha > 0.01;
+    NSInteger state = [objc_getAssociatedObject(pill, &kRecentPillHideStateKey) integerValue];
+    if (!visible) {
+        if (state == 2) objc_setAssociatedObject(pill, &kRecentPillHideStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (state == 2) {
+        // 宿主又把它显示出来了，重新计时
+        objc_setAssociatedObject(pill, &kRecentPillHideStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        state = 0;
+    }
+    if (state == 1) return;
+    objc_setAssociatedObject(pill, &kRecentPillHideStateKey, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *weakPill = pill;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *strong = weakPill;
+        if (!strong) return;
+        if (strong.hidden || strong.alpha < 0.01) {
+            objc_setAssociatedObject(strong, &kRecentPillHideStateKey, @2, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        objc_setAssociatedObject(strong, &kRecentPillHideStateKey, @2, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            strong.alpha = 0;
+        } completion:^(BOOL finished) {
+            if (finished) strong.hidden = YES;
+        }];
+    });
+}
+
 static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView *skip, CGFloat barBottom, CGFloat maxW, UIView *owner) {
     static char kFloatingPillShiftedKey;
     for (UIView *v in container.subviews) {
         if (v == skip) continue;
-        // 已经让过位的浮层（「刚刚在看的内容」这种提示）之后不再改它的 transform：
-        // 宿主用 transform 做淡出/收起，每次布局都覆盖回去会让提示一直挂在画面上不消退
-        if (objc_getAssociatedObject(v, &kFloatingPillShiftedKey)) continue;
         CGFloat w = CGRectGetWidth(v.bounds);
         CGFloat h = CGRectGetHeight(v.bounds);
-        if (!v.hidden && v.alpha > 0.01 && ![v isKindOfClass:UIScrollView.class] && h >= 24 && h <= 56 && w > 60 && w < maxW - 40) {
+        BOOL pillLike = !v.hidden && v.alpha > 0.01 && ![v isKindOfClass:UIScrollView.class] && h >= 24 && h <= 56 && w > 60 && w < maxW - 40;
+        if (pillLike && viewMentionsRecentPill(v, 0)) scheduleRecentPillAutoHide(v);
+        // 已经让过位的浮层之后不再改它的 transform，交给宿主/上面的定时淡出处理
+        if (objc_getAssociatedObject(v, &kFloatingPillShiftedKey)) continue;
+        if (pillLike) {
             CGFloat rawY = v.center.y - h / 2.0;
             CGFloat rootY = [root convertPoint:CGPointMake(0, rawY) fromView:container].y;
             if (rootY < barBottom + 4) {
@@ -1610,13 +1665,13 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
                 [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(shiftLeft, 0)]} on:rightBox owner:bar];
             }
         }
-        // 仿玻璃胶囊比输入容器往左多包 9pt、往右多包 2pt，给文字和光标留出内边距；
-        // 否则编辑时光标正好压在胶囊左侧圆角上，看起来像跑出了搜索栏
-        CGRect glassFrame = inputFrame;
-        glassFrame.origin.x -= 9;
-        glassFrame.size.width += 11;
-        if (!CGRectIsEmpty(circle)) glassFrame.origin.x = MAX(CGRectGetMinX(glassFrame), CGRectGetMaxX(circle) + 4);
-        if (!CGRectIsEmpty(pill)) glassFrame.size.width = MIN(CGRectGetMaxX(glassFrame), CGRectGetMinX(pill) - 4) - CGRectGetMinX(glassFrame);
+        // 输入框实际文字/光标起点比输入容器还要靠左约 10pt，仿玻璃胶囊必须往左多包一截才包得住它们：
+        // 左边留 20pt（有返回圆钮时让到圆钮右侧 4pt 为止），右边留 2pt，光标和文字才有正常内边距
+        CGFloat leftEdge = CGRectGetMinX(inputFrame) - (CGRectIsEmpty(circle) ? 12 : 20);
+        CGFloat rightEdge = CGRectGetMaxX(inputFrame) + 2;
+        if (!CGRectIsEmpty(circle)) leftEdge = MAX(leftEdge, CGRectGetMaxX(circle) + 4);
+        if (!CGRectIsEmpty(pill)) rightEdge = MIN(rightEdge, CGRectGetMinX(pill) - 4);
+        CGRect glassFrame = CGRectMake(leftEdge, CGRectGetMinY(inputFrame), rightEdge - leftEdge, CGRectGetHeight(inputFrame));
         if (CGRectGetWidth(glassFrame) < 40) glassFrame = inputFrame;
         [self plateOn:bar key:&kSearchInputGlassKey below:inputAnchor frame:glassFrame bar:kXHSNativeBarSearch];
     } else {

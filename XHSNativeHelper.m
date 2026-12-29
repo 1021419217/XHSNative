@@ -727,6 +727,13 @@ static char kBarEdgeKey, kSoftEdgeKey, kPublishKey, kSegmentGlassKey, kChannelTi
     if (!list.window || objc_getAssociatedObject(list, &key)) return;
     objc_setAssociatedObject(list, &key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [list.panGestureRecognizer addTarget:[XHSNativeScrollTracker shared] action:@selector(pan:)];
+    // 低系统：首页的列表是启动后才慢慢加进来的，第一次布局时还没它，inset 就漏了；
+    // 新列表一进窗口就在这一帧内补一次首页布局，避免首帧视频冲到顶栏前面再闪一下
+    if (![self supportsGlass]) {
+        UIView *homeBar = XHSNativeConfig.shared.homeBar;
+        if (homeBar && homeBar.window && homeBar.superview && [list isDescendantOfView:homeBar.superview])
+            [XHSNativeLegacy extendHomeFeedUnderNaviBar:homeBar];
+    }
 }
 
 #pragma mark - 市集 / 消息 / 我
