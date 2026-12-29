@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.9.15 · 2026-12-30
+
+- 对照用户 1.9.14 实测截图（像素级测量）与 1.9.12 源码精确定位三处原因：
+  1. 提示原生顶边约 y=120pt（分类栏 104~145pt 区间之内），1.9.12 之所以提示位置正常，靠的正是 adjustFloatingPillsUnderBar 里「顶边 < 分类栏底+4 时用一次性 transform 下移到 分类栏底+8 并打 kFloatingPillShiftedKey marker 不再碰」的逻辑；1.9.13/14 删掉这段后提示便留在原生偏上位置盖住分类文字。
+  2. 1.9.14 改用 window 整树深搜匹配胶囊导致命中外层容器、没藏到提示真身；恢复 1.9.12 的 page/item/innerPager 三层直接子视图扫描与 scheduleRecentPillAutoHide（0.6s 淡出 + 防重入 state 机）。
+  3. 下滑后分类变透明叠卡片字：1.9.14 把分类栏 transform 钉死且不随滚动渐隐，又清了背景；恢复 1.9.12 的 XHSChannelFoldState 折叠偏移与 alpha 渐隐（仅在 dragging/decelerating 时累计，顶部归零）。
+- 保留 1.9.14 已验证正确的部分：不搬 page/item frame（无开屏压顶栏跳变）、按分类栏实际屏幕底闭环计算列表 contentInset.top 并同步 XYPullToRefreshView.originalTopInset（首屏卡片顶 149pt 落位正确）。搜索光标/占位字与个人页小头像修复不变。
+
 ## 1.9.14 · 2026-12-30
 
 - 1.9.13 教训：不搬 page/item frame 是对的（内容不会压顶栏），但完全不补 contentInset 并同步 originalTopInset，会让刷新收尾把内边距恢复为 0，列表内容顶到分类栏层与其重叠。

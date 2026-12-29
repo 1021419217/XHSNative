@@ -951,59 +951,32 @@ static void scheduleRecentPillAutoHide(UIView *pill) {
         [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
             strong.alpha = 0;
         } completion:^(BOOL finished) {
-            // 宿主若中途打断了 alpha 动画，也不能把 state 卡在 2 让提示永远留着
-            strong.alpha = 0;
-            strong.hidden = YES;
+            if (finished) strong.hidden = YES;
         }];
     });
 }
 
-static UIScrollView *findActiveFeedScrollView(UIView *root) {
-    if ([root isKindOfClass:UIScrollView.class]) {
-        UIScrollView *sv = (UIScrollView *)root;
-        if (!sv.hidden && sv.alpha > 0.01 && CGRectGetHeight(sv.bounds) >= 200 && !sv.pagingEnabled) {
-            if (!sv.window) return sv;
-            CGRect winRect = [sv convertRect:sv.bounds toView:nil];
-            if (CGRectGetWidth(CGRectIntersection(winRect, sv.window.bounds)) > CGRectGetWidth(sv.window.bounds) * 0.5) {
-                return sv;
+static void adjustFloatingPillsUnderBar(UIView *container, UIView *root, UIView *skip, CGFloat barBottom, CGFloat maxW, UIView *owner) {
+    static char kFloatingPillShiftedKey;
+    for (UIView *v in container.subviews) {
+        if (v == skip) continue;
+        CGFloat w = CGRectGetWidth(v.bounds);
+        CGFloat h = CGRectGetHeight(v.bounds);
+        BOOL pillLike = !v.hidden && v.alpha > 0.01 && ![v isKindOfClass:UIScrollView.class] && h >= 24 && h <= 56 && w > 60 && w < maxW - 40;
+        BOOL recent = viewMentionsRecentPill(v, 0);
+        if (pillLike && recent) scheduleRecentPillAutoHide(v);
+        // 已经让过位的浮层之后不再改它的 transform，交给宿主/上面的定时淡出处理
+        if (objc_getAssociatedObject(v, &kFloatingPillShiftedKey)) continue;
+        if (pillLike) {
+            CGFloat rawY = v.center.y - h / 2.0;
+            CGFloat rootY = [root convertPoint:CGPointMake(0, rawY) fromView:container].y;
+            if (rootY < barBottom + 4) {
+                [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(0, barBottom + 8 - rootY)]} on:v owner:owner];
+                objc_setAssociatedObject(v, &kFloatingPillShiftedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                continue;
             }
         }
-    }
-    for (UIView *sub in root.subviews) {
-        UIScrollView *found = findActiveFeedScrollView(sub);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static BOOL isRecentPillCapsule(UIView *v, CGFloat winW) {
-    if (v.hidden || v.alpha <= 0.01 || [v isKindOfClass:UIScrollView.class]) return NO;
-    CGFloat w = CGRectGetWidth(v.bounds);
-    CGFloat h = CGRectGetHeight(v.bounds);
-    CGFloat maxW = winW > 0 ? MIN(340, winW * 0.85) : 320;
-    return w >= 60 && w <= maxW && h >= 22 && h <= 64 && viewMentionsRecentPill(v, 0);
-}
-
-// 从窗口整棵树找提示胶囊（新版可能挂在较深的悬浮容器里），只选尺寸符合的小胶囊，不会误伤列表大容器
-static void collectRecentPillCapsules(UIView *view, CGFloat winW, NSMutableArray<UIView *> *out, NSInteger depth) {
-    if (depth > 12) return;
-    for (UIView *sub in view.subviews) {
-        if (sub.hidden) continue;
-        if (isRecentPillCapsule(sub, winW)) [out addObject:sub];
-        collectRecentPillCapsules(sub, winW, out, depth + 1);
-    }
-}
-
-static void hideRecentPillsInRoot(UIView *root, UIView *owner) {
-    if (!root) return;
-    UIWindow *win = root.window;
-    CGFloat winW = win ? CGRectGetWidth(win.bounds) : CGRectGetWidth(root.bounds);
-    NSMutableArray<UIView *> *pills = [NSMutableArray array];
-    collectRecentPillCapsules(win ?: root, winW, pills, 0);
-    for (UIView *pill in pills) {
-        // 不写入任何位移 transform，只撤掉旧版本插件留下的 transform，让宿主按原生坐标摆放
-        [XHSNativeViewState restoreProperties:@[@"transform"] on:pill owner:owner];
-        scheduleRecentPillAutoHide(pill);
+        if (!recent) [XHSNativeViewState restoreProperties:@[@"transform"] on:v owner:owner];
     }
 }
 
@@ -1116,6 +1089,7 @@ static void applyFeedListTopInset(UIScrollView *sv, CGFloat contentTargetScreenY
                 if (pageW <= 0) continue;
                 UIView *topChannelBar = nil;
                 CGFloat channelRawY = 0;
+                CGFloat channelH = 0;
                 for (UIView *item in page.subviews) {
                     if (item.hidden || [item isKindOfClass:UIScrollView.class]) continue;
                     CGFloat h = CGRectGetHeight(item.bounds);
@@ -1125,13 +1099,45 @@ static void applyFeedListTopInset(UIScrollView *sv, CGFloat contentTargetScreenY
                     if (w < pageW * 0.6) continue;
                     topChannelBar = item;
                     channelRawY = rawY;
+                    channelH = h;
                     break;
                 }
                 if (!topChannelBar) continue;
 
-                // 只把分类栏自身精确贴在顶栏正下方（按 root 坐标换算，幂等；原生位置本来就对时平移量为 0）
+                // 分类栏位置对齐顶栏正下方，并沿用 1.9.12 已验证的「随用户下滑向上收起 + 渐隐」逻辑：
+                // 不钉死，避免下滑时列表内容从透明分类栏后面透出叠字。
+                static char kChannelFoldStateKey;
+                XHSChannelFoldState *fold = objc_getAssociatedObject(topChannelBar, &kChannelFoldStateKey);
+                if (!fold) {
+                    fold = [XHSChannelFoldState new];
+                    objc_setAssociatedObject(topChannelBar, &kChannelFoldStateKey, fold, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                UIScrollView *foldSV = findActiveFeedScrollView(page);
+                if (foldSV != fold.trackedScrollView) {
+                    fold.trackedScrollView = foldSV;
+                    fold.hasLastScrolled = NO;
+                }
+                if (foldSV) {
+                    CGFloat scrolled = foldSV.contentOffset.y + foldSV.adjustedContentInset.top;
+                    if (scrolled <= 2.0) {
+                        fold.foldOffset = 0;
+                    } else if (fold.hasLastScrolled && (foldSV.dragging || foldSV.decelerating)) {
+                        CGFloat delta = scrolled - fold.lastScrolled;
+                        if (delta > 0 && scrolled > 6.0) {
+                            fold.foldOffset = MIN(channelH, fold.foldOffset + delta);
+                        } else if (delta < 0) {
+                            fold.foldOffset = MAX(0.0, fold.foldOffset + delta);
+                        }
+                    }
+                    fold.lastScrolled = scrolled;
+                    fold.hasLastScrolled = YES;
+                }
+                CGFloat effectiveFold = MIN(channelH, MAX(0.0, fold.foldOffset));
+                CGFloat progress = channelH > 0 ? (effectiveFold / channelH) : 0;
+                topChannelBar.alpha = MAX(0.0, 1.0 - progress * 1.25);
+                topChannelBar.userInteractionEnabled = (progress < 0.8);
                 CGFloat pageTopInRoot = [root convertPoint:CGPointZero fromView:page].y;
-                CGAffineTransform want = CGAffineTransformMakeTranslation(0, barBottom - pageTopInRoot - channelRawY);
+                CGAffineTransform want = CGAffineTransformMakeTranslation(0, barBottom - pageTopInRoot - channelRawY - effectiveFold);
                 if (!CGAffineTransformEqualToTransform(topChannelBar.transform, want)) {
                     topChannelBar.transform = want;
                 }
@@ -1166,17 +1172,25 @@ static void applyFeedListTopInset(UIScrollView *sv, CGFloat contentTargetScreenY
                 CGFloat contentTargetScreenY = [root convertPoint:CGPointMake(0, CGRectGetHeight(topChannelBar.bounds)) fromView:topChannelBar].y;
                 applyFeedListTopInset(feedSV, contentTargetScreenY, root.window.safeAreaInsets.bottom, root);
 
-                // 顶部细分割线隐藏（不碰 item 的高度与位置）
+                // 提示处理完全沿用 1.9.12（用户实测「位置正常且会消失」）：在 page/item/innerPager 三层找真身，
+                // 顶边高于 分类栏底+4 的用一次性 transform 下移到 分类栏底+8 并打 marker 不再碰，同时 0.6s 自动隐藏。
+                adjustFloatingPillsUnderBar(page, root, topChannelBar, contentTargetScreenY, pageW, naviBar);
                 for (UIView *item in page.subviews) {
                     if (item == topChannelBar) continue;
                     if (CGRectGetMinY(item.frame) < 0 && CGRectGetMaxY(item.frame) <= 1 && !item.subviews.count && item.alpha > 0) {
                         item.alpha = 0;
                     }
+                    adjustFloatingPillsUnderBar(item, root, nil, contentTargetScreenY, pageW, naviBar);
+                    if ([item.subviews.firstObject isKindOfClass:UIScrollView.class]) {
+                        UIScrollView *innerPager = (UIScrollView *)item.subviews.firstObject;
+                        for (UIView *subPage in innerPager.subviews) {
+                            adjustFloatingPillsUnderBar(subPage, root, nil, contentTargetScreenY, pageW, naviBar);
+                        }
+                    }
                 }
             }
         }
     }
-    hideRecentPillsInRoot(root, naviBar);
     extending = NO;
 }
 
