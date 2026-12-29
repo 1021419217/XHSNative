@@ -924,7 +924,7 @@ static BOOL viewMentionsRecentPill(UIView *view, NSInteger depth) {
 }
 
 // 「刚刚在看的内容」原本几秒后会自己淡出；插件把页面整体上移后会给它让一次位，
-// 这会打断宿主自己的收起流程，结果只能等用户滑一下才消失。这里给它补一个 2.5 秒后的淡出。
+// 这会打断宿主自己的收起流程，结果只能等用户滑一下才消失。这里给它补一个 0.6 秒后的快速淡出。
 static void scheduleRecentPillAutoHide(UIView *pill) {
     BOOL visible = !pill.hidden && pill.alpha > 0.01;
     NSInteger state = [objc_getAssociatedObject(pill, &kRecentPillHideStateKey) integerValue];
@@ -940,7 +940,7 @@ static void scheduleRecentPillAutoHide(UIView *pill) {
     if (state == 1) return;
     objc_setAssociatedObject(pill, &kRecentPillHideStateKey, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak UIView *weakPill = pill;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *strong = weakPill;
         if (!strong) return;
         if (strong.hidden || strong.alpha < 0.01) {
@@ -948,7 +948,7 @@ static void scheduleRecentPillAutoHide(UIView *pill) {
             return;
         }
         objc_setAssociatedObject(strong, &kRecentPillHideStateKey, @2, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
             strong.alpha = 0;
         } completion:^(BOOL finished) {
             if (finished) strong.hidden = YES;
@@ -1043,19 +1043,14 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
             }
             // 先同步 XYPullToRefreshView.originalTopInset；刷新加载中绝不改写 contentInset，
             // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204。
-            // 冷启动自动刷新期间列表先透明着，等内容位置落好后再显示，避免首帧内容顶到顶栏后面闪一下
+            // 冷启动自动刷新还没把顶部 inset 落下去时，先把 contentOffset 顶到 -targetTop，
+            // 让首帧内容直接出现在分类栏下面（不藏列表、不白屏，也不碰刷新控件的 inset）
             if (syncPullToRefreshInset(sv, targetTop, NULL)) {
-                if (prevApplied == nil && sv.alpha > 0.01) {
-                    sv.alpha = 0;
-                    __weak UIScrollView *weakSV = sv;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        UIScrollView *strong = weakSV;
-                        if (strong && strong.alpha < 0.01) strong.alpha = 1;
-                    });
+                if (prevApplied == nil && inset.top < targetTop - 0.5 && sv.contentOffset.y > -targetTop + 1.0) {
+                    sv.contentOffset = CGPointMake(sv.contentOffset.x, -targetTop);
                 }
                 return;
             }
-            if (sv.alpha < 0.01) sv.alpha = 1;
             if (fabs(inset.top - targetTop) > 0.5 || insetChanged) {
                 BOOL wasAtTop = (!prevApplied && sv.contentOffset.y <= 2.0)
                     || fabs(sv.contentOffset.y + oldInsetTop) < 2.0
@@ -1570,6 +1565,33 @@ static UIView *visibleTextInputIn(UIView *bar) {
     return best;
 }
 
+// 搜索框的占位文字是独立 label（不在输入框内部），输入框右移时占位文字要一起移，
+// 否则光标会压到第一个字上。
+static void shiftPlaceholderLabels(UIView *bar, UIView *textInput, CGFloat dx) {
+    UIView *scope = textInput.superview ?: bar;
+    UIView *inputSuper = textInput.superview;
+    CGRect inputBox = textInput.frame;  // 用未叠加 transform 的原生 frame 判断位置
+    for (UIView *sub in scope.subviews) {
+        if (sub == textInput || ![sub isKindOfClass:UILabel.class]) continue;
+        if (sub.superview != inputSuper) continue;
+        if (sub.hidden || sub.alpha < 0.01) continue;
+        UILabel *label = (UILabel *)sub;
+        if (![label.text isKindOfClass:NSString.class] || label.text.length == 0) continue;
+        if (CGRectGetWidth(label.bounds) < 4 || CGRectGetHeight(label.bounds) < 4) continue;
+        // 排除按钮里的文字
+        BOOL inButton = NO;
+        for (UIView *up = label.superview; up && up != bar; up = up.superview) {
+            if ([up isKindOfClass:UIButton.class]) { inButton = YES; break; }
+        }
+        if (inButton) continue;
+        // 必须和输入框在同一个水平/垂直区域里（占位文字就在输入框原位置）
+        CGFloat overlap = MIN(CGRectGetMaxY(label.frame), CGRectGetMaxY(inputBox)) - MAX(CGRectGetMinY(label.frame), CGRectGetMinY(inputBox));
+        if (overlap < CGRectGetHeight(inputBox) * 0.6) continue;
+        if (CGRectGetMinX(label.frame) < CGRectGetMinX(inputBox) - 30 || CGRectGetMidX(label.frame) > CGRectGetMidX(inputBox) + 40) continue;
+        [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(dx, 0)]} on:label owner:bar];
+    }
+}
+
 static BOOL isSearchBarInSearchNavigation(UIView *bar) {
     Class searchNavCls = objc_getClass("XYPHSearchNavigationViewController");
     for (UIResponder *r = bar; r; r = r.nextResponder) {
@@ -1709,6 +1731,7 @@ static BOOL isSearchBarInSearchNavigation(UIView *bar) {
         UIView *textInput = visibleTextInputIn(bar);
         if (textInput) {
             [XHSNativeViewState setValues:@{@"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformMakeTranslation(10, 0)]} on:textInput owner:bar];
+            shiftPlaceholderLabels(bar, textInput, 10);
         }
         // 仿玻璃胶囊左边留 20pt（有返回圆钮时让到圆钮右侧 4pt 为止），右边留 2pt
         CGFloat leftEdge = CGRectGetMinX(inputFrame) - (CGRectIsEmpty(circle) ? 12 : 20);
