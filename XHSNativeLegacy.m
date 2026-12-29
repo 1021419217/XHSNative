@@ -958,6 +958,24 @@ static void scheduleRecentPillAutoHide(UIView *pill) {
     });
 }
 
+static UIScrollView *findActiveFeedScrollView(UIView *root) {
+    if ([root isKindOfClass:UIScrollView.class]) {
+        UIScrollView *sv = (UIScrollView *)root;
+        if (!sv.hidden && sv.alpha > 0.01 && CGRectGetHeight(sv.bounds) >= 200 && !sv.pagingEnabled) {
+            if (!sv.window) return sv;
+            CGRect winRect = [sv convertRect:sv.bounds toView:nil];
+            if (CGRectGetWidth(CGRectIntersection(winRect, sv.window.bounds)) > CGRectGetWidth(sv.window.bounds) * 0.5) {
+                return sv;
+            }
+        }
+    }
+    for (UIView *sub in root.subviews) {
+        UIScrollView *found = findActiveFeedScrollView(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static BOOL isRecentPillCapsule(UIView *v, CGFloat winW) {
     if (v.hidden || v.alpha <= 0.01 || [v isKindOfClass:UIScrollView.class]) return NO;
     CGFloat w = CGRectGetWidth(v.bounds);
