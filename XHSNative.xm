@@ -51,56 +51,6 @@
 
 %end
 
-%hook XYTabbarController
-
-- (void)xy_suppressSystemTabBarContentIfNeeded {
-}
-
-- (BOOL)xy_shouldSkipSystemTabBarFrameAdjustment {
-    return YES;
-}
-
-- (void)viewDidLoad {
-    XHSNativeConfig.shared.tabBarController = self;
-    %orig;
-    self.tabBar.unselectedItemTintColor = UIColor.labelColor;
-}
-
-- (void)setViewControllers:(NSArray<UIViewController *> *)pages animated:(BOOL)animated {
-    XHSNativeConfig *config = XHSNativeConfig.shared;
-    // 低系统重排标签是直接换 viewControllers，这时不是小红书在设页面
-    if (config.rebuilding) return %orig;
-    config.pages = nil;
-    %orig;
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    for (UIViewController *page in pages) {
-        UITabBarItem *item = page.tabBarItem;
-        NSString *name = [item respondsToSelector:NSSelectorFromString(@"itemName")] ? [item valueForKey:@"itemName"] : nil;
-        [names addObject:name ?: @""];
-    }
-    config.pageNames = names;
-    config.pages = pages;
-    [XHSNativeHelper rebuildTabs];
-}
-
-// 小红书到处按「第几个页面」来操作，标签换了顺序、多了搜索之后，这几处要按它原来的顺序回答。
-// 系统自己也会调这几个方法，那边要的是真实的显示顺序，所以只对来自小红书主程序的调用做换算
-
-- (NSArray<UIViewController *> *)viewControllers {
-    XHSNativeConfig *config = XHSNativeConfig.shared;
-    return (config.pages && !config.rebuilding && [XHSNativeHelper isAppAddress:__builtin_return_address(0)]) ? config.pages : %orig;
-}
-
-- (NSUInteger)selectedIndex {
-    XHSNativeConfig *config = XHSNativeConfig.shared;
-    if (!config.pages || config.rebuilding || ![XHSNativeHelper isAppAddress:__builtin_return_address(0)]) return %orig;
-    UIViewController *page = self.selectedViewController;
-    NSUInteger index = page ? [config.pages indexOfObjectIdenticalTo:page] : NSNotFound;
-    return index == NSNotFound ? 0 : index;
-}
-
-%end
-
 %hook XYPHHomeTabbarController
 
 - (void)showBadgeWithValue:(NSString *)value forTabBarId:(NSString *)name {
@@ -263,16 +213,6 @@
 - (NSArray *)childViewModels {
     NSArray *orig = %orig;
     return [XHSNativeHelper visibleChannels:orig];
-}
-
-%end
-
-%hook XYMHomeNaviBar
-
-- (void)layoutSubviews {
-    %orig;
-    if ([XHSNativeHelper isLayoutEnabledForCurrentLaunch]) [XHSNativeHelper layoutHomeBar:self];
-    else [XHSNativeHelper customizeChannelsOfBar:self];
 }
 
 %end
@@ -997,6 +937,87 @@ static char kAskedKey;
 
 %end
 
+// 首页底栏控制器与顶栏玻璃的关键 Hook 单独成组：冷启动时若其所在框架尚未加载，延迟到类注册后补挂，避免整次启动无玻璃
+%group DeferredHomeCore
+
+%hook XYTabbarController
+
+- (void)xy_suppressSystemTabBarContentIfNeeded {
+}
+
+- (BOOL)xy_shouldSkipSystemTabBarFrameAdjustment {
+    return YES;
+}
+
+- (void)viewDidLoad {
+    XHSNativeConfig.shared.tabBarController = self;
+    %orig;
+    self.tabBar.unselectedItemTintColor = UIColor.labelColor;
+}
+
+- (void)setViewControllers:(NSArray<UIViewController *> *)pages animated:(BOOL)animated {
+    XHSNativeConfig *config = XHSNativeConfig.shared;
+    // 低系统重排标签是直接换 viewControllers，这时不是小红书在设页面
+    if (config.rebuilding) return %orig;
+    config.pages = nil;
+    %orig;
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (UIViewController *page in pages) {
+        UITabBarItem *item = page.tabBarItem;
+        NSString *name = [item respondsToSelector:NSSelectorFromString(@"itemName")] ? [item valueForKey:@"itemName"] : nil;
+        [names addObject:name ?: @""];
+    }
+    config.pageNames = names;
+    config.pages = pages;
+    [XHSNativeHelper rebuildTabs];
+}
+
+// 小红书到处按「第几个页面」来操作，标签换了顺序、多了搜索之后，这几处要按它原来的顺序回答。
+// 系统自己也会调这几个方法，那边要的是真实的显示顺序，所以只对来自小红书主程序的调用做换算
+
+- (NSArray<UIViewController *> *)viewControllers {
+    XHSNativeConfig *config = XHSNativeConfig.shared;
+    return (config.pages && !config.rebuilding && [XHSNativeHelper isAppAddress:__builtin_return_address(0)]) ? config.pages : %orig;
+}
+
+- (NSUInteger)selectedIndex {
+    XHSNativeConfig *config = XHSNativeConfig.shared;
+    if (!config.pages || config.rebuilding || ![XHSNativeHelper isAppAddress:__builtin_return_address(0)]) return %orig;
+    UIViewController *page = self.selectedViewController;
+    NSUInteger index = page ? [config.pages indexOfObjectIdenticalTo:page] : NSNotFound;
+    return index == NSNotFound ? 0 : index;
+}
+
+%end
+
+
+%hook XYMHomeNaviBar
+
+- (void)layoutSubviews {
+    %orig;
+    if ([XHSNativeHelper isLayoutEnabledForCurrentLaunch]) [XHSNativeHelper layoutHomeBar:self];
+    else [XHSNativeHelper customizeChannelsOfBar:self];
+}
+
+%end
+
+
+%end
+
+static void initDeferredHomeCoreOnce(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    %init(DeferredHomeCore);
+}
+
+static void scheduleDeferredHomeCoreInit(void) {
+    [XHSNativeHelper runWhenClassesAvailable:@[@"XYTabbarController", @"XYMHomeNaviBar"] block:^{
+        initDeferredHomeCoreOnce();
+        [XHSNativeHelper refreshGlassAfterLateHookInstall];
+    }];
+}
+
 %ctor {
     %init(XYMHomeDataSource = objc_getClass("XYHomeModule.XYMHomeDataSource"),
           XYMainFrameEntranceConfig = objc_getClass("XYHomeModule.MainFrameEntranceConfigManager"),
@@ -1015,6 +1036,7 @@ static char kAskedKey;
           XYNoteDirectionView = objc_getClass("XYNoteModule.NoteDirectionView"),
           XYVFHeadView = objc_getClass("XYOldNoteModule.VFHeadView"),
           XYVFBottomEngageView = objc_getClass("XYOldNoteModule.VFBottomEngageView"));
+    scheduleDeferredHomeCoreInit();
     // 低系统的那一份在 XHSNativeLegacyHooks.xm 里加载
     if (![XHSNativeHelper supportsGlass]) return;
 

@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.9.19 · 2026-12-30
+
+- 修复「偶发进软件玻璃效果完全不生效（顶栏底栏都是原生样式），杀掉重进才恢复」：
+  - 根因：上游使用 Theos Logos internal 生成器（直接 `method_setImplementation`，非 MSHookMessageEx）。`%init` 在 `%ctor` 里一次性执行 `objc_getClass`；冷启动若宿主对应框架镜像尚未加载，类指针为 NULL，`_logos_register_hook` 的 `while(_class)` 循环直接跳过且不保存 `_orig`（且 Logos 编译期禁止同组二次 `%init`），导致这些类整次启动永久无 hook，只能杀进程重碰运气。UIKit 的 `UITabBar` 仍被 hook，但其 `layoutLegacyTabBar` 因 `tabBarController` 未登记而 return，表现为纯原生底栏+纯原生顶栏。
+  - 修复：拆出 `DeferredHomeCore`（`XYTabbarController`、`XYMHomeNaviBar` 顶栏 layoutSubviews）与 `LegacyCore`（低系统底栏/标签/首页/个人页顶栏等 8 个核心 Hook）两组。新增 `runWhenClassesAvailable:block:`：类已存在时在 `%ctor` 同步立即执行（与 1.9.18 正常启动时机一致）；类未就绪时挂起，通过 `_dyld_register_func_for_add_image`（投递主队列，不在 dyld 锁内 hook）+ 主线程 0.3~10s 有界重试，类全部注册后只执行一次 `%init`。
+  - 补挂后若相关视图已在屏，立即执行 `refreshGlassAfterLateHookInstall`：补调 `layoutHomeBar` 生成顶栏玻璃，登记 `tabBarController`、补齐 `pages/pageNames` 并触发 `rebuildTabs` 与 `layoutLegacyTabBar`。
+- 首页零干预（1.9.17 确立）、搜索光标收敛（1.9.18）等已验证行为均保持不变。
+
 ## 1.9.18 · 2026-12-30
 
 - 搜索栏光标与文字整体过于靠后：实测光标距胶囊左约 30pt，源于此前三层右移叠加（backButtonSpacing 6→22 即 +16pt、输入框额外 +10pt、占位文字 +14pt）。

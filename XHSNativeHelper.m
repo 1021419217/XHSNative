@@ -8,6 +8,7 @@
 #import "XHSNativeHelper.h"
 #import <dlfcn.h>
 #import <mach-o/loader.h>
+#import <mach-o/dyld.h>
 #import <mach-o/nlist.h>
 #import <mach/mach.h>
 #import <objc/message.h>
@@ -1426,6 +1427,108 @@ static void darken(UIView *glass) {
 #pragma mark - 系统版本
 
 // 玻璃相关的 hook 只在启动时注册，这次启动按启动时的设置算
+#pragma mark - 延迟类 Hook 初始化（冷启动框架未加载兜底）
+
+static NSMutableArray<NSDictionary *> *sDeferredClassBlocks;
+static BOOL sDeferredDyldRegistered, sDeferredTimersScheduled;
+
+static BOOL deferredClassesReady(NSArray<NSString *> *names) {
+    for (NSString *name in names) {
+        if (!NSClassFromString(name)) return NO;
+    }
+    return YES;
+}
+
+static void flushDeferredClassBlocks(void) {
+    if (!sDeferredClassBlocks.count) return;
+    for (NSDictionary *item in [sDeferredClassBlocks copy]) {
+        if (!deferredClassesReady(item[@"names"])) continue;
+        [sDeferredClassBlocks removeObject:item];
+        void (^block)(void) = item[@"block"];
+        if (block) block();
+    }
+}
+
+static void onDeferredDyldImageAdded(const struct mach_header *mh, intptr_t slide) {
+    // 回调处于 dyld 锁内，绝不在这里 hook 或取 ObjC 类；投递主队列处理，且 flush 在无待办时零开销
+    dispatch_async(dispatch_get_main_queue(), ^{ flushDeferredClassBlocks(); });
+}
+
++ (void)runWhenClassesAvailable:(NSArray<NSString *> *)classNames block:(void (^)(void))block {
+    if (!block) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self runWhenClassesAvailable:classNames block:block]; });
+        return;
+    }
+    if (deferredClassesReady(classNames)) {
+        block();
+        return;
+    }
+    if (!sDeferredClassBlocks) sDeferredClassBlocks = [NSMutableArray array];
+    [sDeferredClassBlocks addObject:@{@"names": [classNames copy], @"block": [block copy]}];
+    if (!sDeferredDyldRegistered) {
+        sDeferredDyldRegistered = YES;
+        _dyld_register_func_for_add_image(onDeferredDyldImageAdded);
+    }
+    if (!sDeferredTimersScheduled) {
+        sDeferredTimersScheduled = YES;
+        for (NSNumber *sec in @[@0.3, @1.0, @2.5, @5.0, @10.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                flushDeferredClassBlocks();
+            });
+        }
+    }
+}
+
+static void walkViewsForDeferredHomeBar(UIView *root, Class barClass) {
+    if (!root) return;
+    if (barClass && [root isKindOfClass:barClass]) {
+        [XHSNativeHelper layoutHomeBar:(XYMHomeNaviBar *)root];
+        [root setNeedsLayout];
+    }
+    for (UIView *sub in root.subviews) walkViewsForDeferredHomeBar(sub, barClass);
+}
+
+static void collectViewControllersOfClass(UIViewController *vc, Class cls, NSMutableArray *out) {
+    if (!vc) return;
+    if ([vc isKindOfClass:cls]) [out addObject:vc];
+    for (UIViewController *child in vc.childViewControllers) collectViewControllersOfClass(child, cls, out);
+    collectViewControllersOfClass(vc.presentedViewController, cls, out);
+}
+
++ (void)refreshGlassAfterLateHookInstall {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshGlassAfterLateHookInstall]; });
+        return;
+    }
+    XHSNativeConfig *config = XHSNativeConfig.shared;
+    Class barClass = NSClassFromString(@"XYMHomeNaviBar");
+    Class tbcClass = NSClassFromString(@"XYTabbarController");
+    NSMutableArray<UIViewController *> *tbcs = [NSMutableArray array];
+
+    for (UIWindow *win in UIApplication.sharedApplication.windows) {
+        if (win.isHidden) continue;
+        walkViewsForDeferredHomeBar(win, barClass);
+        collectViewControllersOfClass(win.rootViewController, tbcClass, tbcs);
+    }
+    for (XYTabbarController *tbc in tbcs) {
+        config.tabBarController = tbc;
+        if (!config.pages.count) {
+            NSArray *pages = tbc.viewControllers;
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (UIViewController *page in pages) {
+                UITabBarItem *item = page.tabBarItem;
+                NSString *name = [item respondsToSelector:NSSelectorFromString(@"itemName")] ? [item valueForKey:@"itemName"] : nil;
+                [names addObject:name ?: @""];
+            }
+            config.pageNames = names;
+            config.pages = pages;
+        }
+        [self rebuildTabs];
+        if (![self supportsGlass]) [XHSNativeLegacy layoutLegacyTabBar:tbc.tabBar];
+    }
+}
+
 + (BOOL)isLayoutEnabledForCurrentLaunch {
     static dispatch_once_t once;
     static BOOL enabled;

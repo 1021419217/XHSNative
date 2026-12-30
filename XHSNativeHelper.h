@@ -94,6 +94,12 @@
 + (BOOL)isLayoutEnabledForCurrentLaunch;
 + (BOOL)supportsGlass;
 
+// 启动时类所在框架可能尚未 dlopen，objc_getClass 为空会让 Logos internal 静默漏 hook。
+// 类已就绪时同步立即执行 block；未就绪时在 dyld 新镜像加载与主线程延时重试时补齐，最多执行一次。
++ (void)runWhenClassesAvailable:(NSArray<NSString *> *)classNames block:(void (^)(void))block;
+// 延迟补挂 hook 后，对已经上屏的首页顶栏 / 底栏立即补一次布局与标签重建。
++ (void)refreshGlassAfterLateHookInstall;
+
 #pragma mark - iOS 27.1 以下
 
 + (void)patchOlderSystems;

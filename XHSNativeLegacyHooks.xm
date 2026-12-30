@@ -34,6 +34,8 @@
 // showBadgeWithValue 这里包在外层
 static BOOL gInMeBadge, gInShowBadgeForTabId;
 
+%group LegacyCore
+
 %hook UITabBar
 
 - (void)setStandardAppearance:(UITabBarAppearance *)appearance {
@@ -244,6 +246,8 @@ static char kPreviousPageKey;
 
 %end
 
+%end
+
 #pragma mark - 搜索页
 
 %hook XYNativeSearchBar
@@ -330,8 +334,23 @@ static char kPreviousPageKey;
 
 %end
 
+static void initLegacyCoreOnce(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    %init(LegacyCore);
+}
+
+static void scheduleLegacyCoreInit(void) {
+    [XHSNativeHelper runWhenClassesAvailable:@[@"UITabBar", @"XYTabBarItem", @"XYTabbarController", @"XYMHomeViewController", @"XYPFProfileV2NavigationBar"] block:^{
+        initLegacyCoreOnce();
+        [XHSNativeHelper refreshGlassAfterLateHookInstall];
+    }];
+}
+
 %ctor {
     if (![XHSNativeHelper isLayoutEnabledForCurrentLaunch] || [XHSNativeHelper supportsGlass]) return;
+    scheduleLegacyCoreInit();
     %init(XYNativeSearchBar = objc_getClass("XYSearchBar.XYSearchBarV2"),
           XYAdsGoodsNoteBottom = objc_getClass("XYAdsBusiness.AdsGoodsNoteBottomView"),
           XYNoteDetailPage = objc_getClass("XYNoteModule.NoteDetailPageInterface"),
